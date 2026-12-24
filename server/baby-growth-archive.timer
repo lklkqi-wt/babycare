@@ -1,0 +1,13 @@
+[Unit]
+Description=Daily archive of 宝宝成长记录 server snapshots
+Requires=baby-growth-archive.service
+
+[Timer]
+OnCalendar=*-*-* 03:20:00
+Persistent=true
+RandomizedDelaySec=5m
+AccuracySec=1m
+Unit=baby-growth-archive.service
+
+[Install]
+WantedBy=timers.target

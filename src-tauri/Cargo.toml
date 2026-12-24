@@ -1,0 +1,43 @@
+[package]
+name = "baby-growth-record"
+version = "1.5.25"
+description = "宝宝成长记录 - 本地优先的宝宝成长日记与 QQ 机器人"
+authors = ["Baby Growth Record"]
+edition = "2021"
+rust-version = "1.77.2"
+
+[lib]
+name = "baby_growth_record_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.37", features = ["bundled", "backup"] }
+chrono = { version = "0.4", features = ["serde"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
+axum = { version = "0.8", features = ["ws"] }
+futures-util = "0.3"
+rand = "0.8"
+regex = "1"
+reqwest = { version = "0.13", default-features = false, features = ["json", "native-tls"] }
+tokio-tungstenite = { version = "0.26", features = ["native-tls"] }
+urlencoding = "2"
+base64 = "0.22"
+sha2 = "0.11"
+zip = { version = "0.6", default-features = false, features = ["deflate"] }
+tauri-plugin-dialog = "2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true

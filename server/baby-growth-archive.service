@@ -1,0 +1,9 @@
+[Unit]
+Description=宝宝成长记录 server snapshot offline archive
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/baby-growth-cloud/archive_snapshots.py
+Nice=10
+NoNewPrivileges=true

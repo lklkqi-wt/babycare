@@ -1,0 +1,17 @@
+node_modules
+dist
+src-tauri/target
+server/bot-worker/target
+*.log
+.DS_Store
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Generated local release copies and the internal validation log contain
+# personal/deployment details. Installers are published as GitHub Release assets.
+release/
+docs/验证记录.md

@@ -1,0 +1,56 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "宝宝成长记录",
+  "version": "1.5.25",
+  "identifier": "com.baobaogrowth.desktop",
+  "build": {
+    "beforeDevCommand": "pnpm dev",
+    "devUrl": "http://127.0.0.1:1420",
+    "beforeBuildCommand": "pnpm build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "宝宝成长记录",
+        "width": 1360,
+        "height": 880,
+        "minWidth": 1120,
+        "minHeight": 720,
+        "center": true,
+        "resizable": true,
+        "fullscreen": false,
+        "theme": "Light"
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": [
+      "nsis"
+    ],
+    "category": "Productivity",
+    "shortDescription": "记录宝宝每日成长的本地日记，并可通过 QQ 机器人对话记录与查看。",
+    "longDescription": "宝宝成长记录是一款本地优先的 Windows 桌面应用，使用 Tauri 与 SQLite（rusqlite）构建。记录体重、身高、奶量、大小便和用药，查看成长趋势，并支持接入 QQ 开放平台官方机器人（AppID/AppSecret）或 OneBot v11 QQ 机器人；在 QQ 对话中自然语言记录与查询。",
+    "copyright": "Copyright © 2026 宝宝成长记录",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico"
+    ],
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": [
+          "SimpChinese"
+        ],
+        "displayLanguageSelector": false
+      }
+    }
+  }
+}
