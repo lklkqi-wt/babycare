@@ -169,7 +169,7 @@
         case "test_cloud_connection": return clone({ revision: cloudConfig.revision, savedAt: cloudConfig.lastSyncAt, sha256: "mock-sha", size: 286720, device: "mock-pc", hasData: cloudConfig.revision > 0, recordCount: records.length });
         case "cloud_upload_now": { cloudConfig.revision += 1; cloudConfig.lastSyncAt = new Date().toISOString(); cloudConfig.lastSyncSha = "mock-sha"; return clone({ uploaded: true, alreadySynced: false, revision: cloudConfig.revision, savedAt: cloudConfig.lastSyncAt, localSha256: "mock-sha", size: 286720 }); }
         case "cloud_download_now": return clone({ revision: cloudConfig.revision, savedAt: cloudConfig.lastSyncAt, recordCount: records.length, localBackupPath: "C:\\mock\\before-restore.db" });
-        case "get_app_info": return { version: "1.5.25", dbPath: "C:\\Users\\lklkq\\AppData\\Roaming\\com.baobaogrowth.desktop\\baby-growth.db", dataDir: "C:\\Users\\lklkq\\AppData\\Roaming\\com.baobaogrowth.desktop", babyCount: baby ? 1 : 0, recordCount: records.length };
+        case "get_app_info": return { version: "1.5.26", dbPath: "C:\\Users\\lklkq\\AppData\\Roaming\\com.baobaogrowth.desktop\\baby-growth.db", dataDir: "C:\\Users\\lklkq\\AppData\\Roaming\\com.baobaogrowth.desktop", babyCount: baby ? 1 : 0, recordCount: records.length };
         case "seed_demo_data": if (baby) throw "已经有宝宝档案了，不能再载入示例数据。"; seedDemo(); return clone(baby);
         case "clear_all_data": baby = null; records = []; bindings = []; logs = []; pending = null; config = { ...config, enabled: false }; status = { ...status, running: false, connectedClients: 0, listening: null, lastEventAt: null, selfId: null, lastError: null }; return null;
         case "get_bot_overview": {

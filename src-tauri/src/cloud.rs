@@ -24,6 +24,14 @@ const MAX_SNAPSHOT_BYTES: usize = 40 * 1024 * 1024;
 static AUTO_SYNC_LOCK: StdMutex<()> = StdMutex::new(());
 static LAST_REMOTE_CHECK: std::sync::OnceLock<StdMutex<std::time::Instant>> = std::sync::OnceLock::new();
 static SYNC_WAKE: std::sync::OnceLock<tokio::sync::Notify> = std::sync::OnceLock::new();
+static LOCAL_WRITE_LOCK: std::sync::OnceLock<StdMutex<()>> = std::sync::OnceLock::new();
+
+/// Serialize local app mutations with the final check-and-apply step of a sync.
+/// Background downloads do NOT hold this lock; they only take it after receiving
+/// remote bytes to verify that the local snapshot did not change in the meantime.
+pub fn lock_local_changes() -> std::sync::MutexGuard<'static, ()> {
+    LOCAL_WRITE_LOCK.get_or_init(|| StdMutex::new(())).lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 fn sync_wake() -> &'static tokio::sync::Notify {
     SYNC_WAKE.get_or_init(tokio::sync::Notify::new)
@@ -786,7 +794,7 @@ fn save_baseline(data_dir: &Path, bytes: &[u8]) -> Result<(), String> {
 fn reconcile_and_upload(data_dir: &Path, db_path: &Path) -> Result<CloudTransferInfo, String> {
     let baseline = fs::read(baseline_path(data_dir))
         .map_err(|err| format!("检测到服务器有更新，但本机缺少上次同步基线（{}）；本次不会覆盖任何数据。{err}", baseline_path(data_dir).display()))?;
-    let (local_bytes, _) = local_snapshot(data_dir, db_path)?;
+    let (local_bytes, local_sha) = local_snapshot(data_dir, db_path)?;
     let device = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows".to_string());
     let mut last_error = String::new();
     for attempt in 0..5u32 {
@@ -800,6 +808,10 @@ fn reconcile_and_upload(data_dir: &Path, db_path: &Path) -> Result<CloudTransfer
         let merged_at = chrono::Local::now().to_rfc3339();
         let merge_summary = report.summary();
         if merged_sha == remote.sha256 {
+            let _local_guard = lock_local_changes();
+            if local_snapshot_differs(data_dir, db_path, &local_sha)? {
+                return Err("同步期间本机又有新记录；没有写回旧合并快照，稍后会自动重试。".to_string());
+            }
             apply_snapshot_bytes(data_dir, db_path, &merged, Some(&local_bytes))?;
             download_missing_checkup_blobs(data_dir, &config, db_path)?;
             let (_, local_sha) = local_snapshot(data_dir, db_path)?;
@@ -832,6 +844,12 @@ fn reconcile_and_upload(data_dir: &Path, db_path: &Path) -> Result<CloudTransfer
             return Err(format!("自动合并上传失败：{message}"));
         }
         let ack: CloudRemoteInfo = serde_json::from_value(value).map_err(|err| format!("服务器确认格式异常：{err}"))?;
+        // Re-check under the local-write lock immediately before replacing the
+        // local DB: a record saved during the network/merge work must not be lost.
+        let _local_guard = lock_local_changes();
+        if local_snapshot_differs(data_dir, db_path, &local_sha)? {
+            return Err("同步期间本机又有新记录；服务器已收到旧合并快照，但本机没有写回它，稍后会自动重试并保留新记录。".to_string());
+        }
         apply_snapshot_bytes(data_dir, db_path, &merged, Some(&local_bytes))?;
         download_missing_checkup_blobs(data_dir, &config, db_path)?;
         let (_, local_sha) = local_snapshot(data_dir, db_path)?;
@@ -875,7 +893,7 @@ pub fn upload_now(data_dir: &Path, db_path: &Path, force: bool) -> Result<CloudT
     if remote.revision != config.revision && remote.revision != 0 && !force {
         if config.last_sync_sha.as_deref() == Some(sha.as_str()) {
             // No local edits since the last sync: just adopt the newer server snapshot.
-            let pulled = pull_now(data_dir, db_path)?;
+            let pulled = pull_now(data_dir, db_path, Some(&sha))?;
             return Ok(CloudTransferInfo {
                 uploaded: false,
                 already_synced: true,
@@ -952,9 +970,17 @@ fn validate_snapshot_file(path: &Path) -> Result<i64, String> {
     Ok(count)
 }
 
+/// Compare the current on-disk snapshot hash with the one captured before a sync.
+/// Used only while holding `lock_local_changes`; a mismatch means a save happened
+/// during the network wait and the downloaded/merged bytes must not be applied.
+fn local_snapshot_differs(data_dir: &Path, db_path: &Path, expected_sha: &str) -> Result<bool, String> {
+    let (_, current_sha) = local_snapshot(data_dir, db_path)?;
+    Ok(current_sha != expected_sha)
+}
+
 /// Download the newest server snapshot and replace the local database. The caller
 /// must stop the QQ bot gateways before invoking this and restart them afterwards.
-pub fn pull_now(data_dir: &Path, db_path: &Path) -> Result<CloudPullInfo, String> {
+pub fn pull_now(data_dir: &Path, db_path: &Path, expected_local_sha: Option<&str>) -> Result<CloudPullInfo, String> {
     let mut config = load_config(data_dir)?;
     let value = run_ssh(data_dir, &config, "download", None)?;
     if value.get("ok").and_then(Value::as_bool) != Some(true) {
@@ -980,9 +1006,20 @@ pub fn pull_now(data_dir: &Path, db_path: &Path) -> Result<CloudPullInfo, String
         Err(err) => { let _ = fs::remove_file(&incoming); return Err(err); }
     };
 
+    // The network download above may take seconds. Re-check the local snapshot
+    // under the local-write lock just before applying the downloaded bytes: a
+    // record saved while we were waiting must NEVER be overwritten by a pull that
+    // was decided when the local DB was still clean.
+    let _local_guard = lock_local_changes();
     // Keep a local safety copy of the pre-restore database. The server also keeps
     // its own previous versions, but this makes an accidental click harmless.
     let (current_snapshot, _) = local_snapshot(data_dir, db_path)?;
+    if let Some(expected) = expected_local_sha {
+        if local_snapshot_differs(data_dir, db_path, expected)? {
+            let _ = fs::remove_file(&incoming);
+            return Err("同步期间本机又有新记录；本次旧快照没有覆盖本机，稍后会自动合并重试。".to_string());
+        }
+    }
     let backup_path = dir.join("before-restore.db");
     fs::write(&backup_path, &current_snapshot).map_err(|err| fs_err("写入恢复前备份", &backup_path, err))?;
 
@@ -1058,7 +1095,7 @@ pub fn auto_sync(data_dir: &Path, db_path: &Path, force_remote_check: bool) -> b
         if !should_check_remote_now(force_remote_check) { return false; }
         match remote_status(data_dir, &config) {
             Ok(remote) if remote.revision > config.revision => {
-                match pull_now(data_dir, db_path) {
+                match pull_now(data_dir, db_path, Some(sha.as_str())) {
                     Ok(_) => return true,
                     Err(err) => { record_error(data_dir, &err); return false; }
                 }
@@ -1347,5 +1384,31 @@ mod tests {
         assert!(timed_out, "long-running child should hit the deadline");
         assert!(started.elapsed() < std::time::Duration::from_secs(3), "timeout path should be prompt");
         assert!(child.try_wait().unwrap().is_some(), "hung child must be killed before returning");
+    }
+
+    #[test]
+    fn local_snapshot_differs_detects_medication_saved_during_pull_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        let db_path = data_dir.join("race.db");
+        db::init_db(&db_path).unwrap();
+        {
+            let conn = db::connect(&db_path).unwrap();
+            db::create_baby(&conn, "小满", "2026-08-04", "girl").unwrap();
+            db::save_record(&conn, &RecordInput { kind: "feeding".into(), recorded_at: "2026-12-24T10:15:00".into(), amount_ml: Some(120.0), ..Default::default() }, "manual").unwrap();
+        }
+        let (_, snapshot_before_wait) = local_snapshot(data_dir, &db_path).unwrap();
+        assert!(!local_snapshot_differs(data_dir, &db_path, &snapshot_before_wait).unwrap());
+        // Simulate the user saving medicine while the pull was waiting on SSH.
+        {
+            let conn = db::connect(&db_path).unwrap();
+            db::save_record(&conn, &RecordInput { kind: "medication".into(), recorded_at: "2026-12-24T10:16:00".into(), med_name: Some("维生素 D3".into()), dose: Some("1滴".into()), ..Default::default() }, "manual").unwrap();
+            let meds = db::list_records(&conn, Some("medication"), None, None, None).unwrap();
+            assert_eq!(meds.len(), 1);
+        }
+        // The guarded pull must notice this and skip apply instead of overwriting id844.
+        assert!(local_snapshot_differs(data_dir, &db_path, &snapshot_before_wait).unwrap());
+        let conn = db::connect(&db_path).unwrap();
+        assert_eq!(db::list_records(&conn, Some("medication"), None, None, None).unwrap().len(), 1);
     }
 }

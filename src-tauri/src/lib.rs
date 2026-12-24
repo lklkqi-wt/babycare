@@ -60,6 +60,7 @@ fn get_baby(state: State<'_, AppState>) -> Result<Option<Baby>, String> {
 
 #[tauri::command]
 fn create_baby(state: State<'_, AppState>, name: String, birthday: String, gender: String) -> Result<Baby, String> {
+    let _local_guard = cloud::lock_local_changes();
     let conn = state.connect()?;
     let baby = db::create_baby(&conn, &name, &birthday, &gender).map_err(cmd_err)?;
     cloud::notify_local_change();
@@ -74,6 +75,7 @@ fn update_baby(
     birthday: String,
     gender: String,
 ) -> Result<Baby, String> {
+    let _local_guard = cloud::lock_local_changes();
     let conn = state.connect()?;
     let baby = db::update_baby(&conn, id, &name, &birthday, &gender).map_err(cmd_err)?;
     cloud::notify_local_change();
@@ -125,6 +127,7 @@ fn list_records(
 
 #[tauri::command]
 fn save_record(state: State<'_, AppState>, input: RecordInput) -> Result<RecordItem, String> {
+    let _local_guard = cloud::lock_local_changes();
     let conn = state.connect()?;
     let record = db::save_record(&conn, &input, "manual").map_err(cmd_err)?;
     cloud::notify_local_change();
@@ -133,6 +136,7 @@ fn save_record(state: State<'_, AppState>, input: RecordInput) -> Result<RecordI
 
 #[tauri::command]
 fn delete_record(state: State<'_, AppState>, id: i64) -> Result<(), String> {
+    let _local_guard = cloud::lock_local_changes();
     let conn = state.connect()?;
     db::delete_record(&conn, id).map_err(cmd_err)?;
     cloud::notify_local_change();
@@ -147,6 +151,7 @@ fn get_app_info(state: State<'_, AppState>) -> Result<AppInfo, String> {
 
 #[tauri::command]
 fn seed_demo_data(state: State<'_, AppState>) -> Result<Baby, String> {
+    let _local_guard = cloud::lock_local_changes();
     let conn = state.connect()?;
     let baby = db::seed_demo_data(&conn).map_err(cmd_err)?;
     cloud::notify_local_change();
@@ -159,6 +164,7 @@ async fn clear_all_data(state: State<'_, AppState>) -> Result<(), String> {
     state.bot.stop().await;
     state.official.stop().await;
     clear_pending_code(&state);
+    let _local_guard = cloud::lock_local_changes();
     let conn = state.connect()?;
     db::clear_all_data(&conn).map_err(cmd_err)?;
     cloud::notify_local_change();
@@ -227,6 +233,7 @@ async fn save_bot_config(state: State<'_, AppState>, mut config: BotConfig) -> R
     }
 
     let (previous_mode, previous_app_id) = {
+        let _local_guard = cloud::lock_local_changes();
         let conn = state.connect()?;
         let previous = db::load_bot_config(&conn).map_err(cmd_err)?;
         db::save_bot_config(&conn, &config).map_err(cmd_err)?;
@@ -289,6 +296,7 @@ fn generate_bind_code(state: State<'_, AppState>) -> Result<PendingCodeInfo, Str
 
 #[tauri::command]
 fn remove_bot_binding(state: State<'_, AppState>, id: i64) -> Result<(), String> {
+    let _local_guard = cloud::lock_local_changes();
     let conn = state.connect()?;
     db::remove_binding(&conn, id).map_err(cmd_err)?;
     cloud::notify_local_change();
@@ -303,6 +311,7 @@ fn list_reminders(state: State<'_, AppState>) -> Result<Vec<db::Reminder>, Strin
 
 #[tauri::command]
 fn cancel_reminder(state: State<'_, AppState>, id: i64) -> Result<bool, String> {
+    let _local_guard = cloud::lock_local_changes();
     let conn = state.connect()?;
     let changed = db::cancel_reminder_by_id(&conn, id).map_err(cmd_err)?;
     if changed { cloud::notify_local_change(); }
@@ -312,6 +321,7 @@ fn cancel_reminder(state: State<'_, AppState>, id: i64) -> Result<bool, String> 
 #[tauri::command]
 fn snooze_reminder(state: State<'_, AppState>, id: i64, minutes: i64) -> Result<bool, String> {
     if !(1..=7 * 24 * 60).contains(&minutes) { return Err("推迟时间需要在 1 分钟到 7 天之间。".to_string()); }
+    let _local_guard = cloud::lock_local_changes();
     let conn = state.connect()?;
     let now = chrono::Local::now();
     let now_naive = now.naive_local();
@@ -337,6 +347,7 @@ fn preview_diary_import(state: State<'_, AppState>, path: String) -> Result<diar
 
 #[tauri::command]
 fn import_diary_file(state: State<'_, AppState>, path: String, mode: String) -> Result<diary_json::DiaryImportResult, String> {
+    let _local_guard = cloud::lock_local_changes();
     let mut conn = state.connect()?;
     let result = diary_json::import_diary_file(Path::new(&path), &mut conn, &mode).map_err(cmd_err)?;
     cloud::notify_local_change();
@@ -362,6 +373,7 @@ fn list_checkups(state: State<'_, AppState>) -> Result<Vec<checkups::CheckupReco
 
 #[tauri::command]
 fn save_checkup(state: State<'_, AppState>, input: checkups::CheckupInput) -> Result<checkups::CheckupRecord, String> {
+    let _local_guard = cloud::lock_local_changes();
     let conn = state.connect()?;
     let record = checkups::save_checkup(&conn, &state.data_dir, input).map_err(cmd_err)?;
     cloud::notify_local_change();
@@ -370,6 +382,7 @@ fn save_checkup(state: State<'_, AppState>, input: checkups::CheckupInput) -> Re
 
 #[tauri::command]
 fn delete_checkup(state: State<'_, AppState>, id: i64) -> Result<(), String> {
+    let _local_guard = cloud::lock_local_changes();
     let conn = state.connect()?;
     checkups::delete_checkup(&conn, id).map_err(cmd_err)?;
     cloud::notify_local_change();
@@ -438,7 +451,7 @@ async fn cloud_download_now(state: State<'_, AppState>) -> Result<cloud::CloudPu
     clear_pending_code(&state);
     let data_dir = state.data_dir.clone();
     let db_path = state.db_path.clone();
-    let joined = tauri::async_runtime::spawn_blocking(move || cloud::pull_now(&data_dir, &db_path)).await;
+    let joined = tauri::async_runtime::spawn_blocking(move || cloud::pull_now(&data_dir, &db_path, None)).await;
     let result = match joined {
         Ok(inner) => inner,
         Err(err) => Err(format!("从服务器恢复任务失败：{err}")),
