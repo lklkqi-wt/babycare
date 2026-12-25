@@ -11,10 +11,12 @@
 //!    POST /v2/groups/{group_openid}/messages using `msg_id` + `msg_seq`.
 
 use std::collections::{HashSet, VecDeque};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use futures_util::{SinkExt, StreamExt};
 use reqwest::Client;
 use serde_json::{json, Value};
@@ -731,6 +733,7 @@ async fn handle_official_message(
         let actionable = matches!(
             command,
             ParsedCommand::Add { .. }
+                | ParsedCommand::Checkups { .. }
                 | ParsedCommand::QueryDate { .. }
                 | ParsedCommand::QueryRange { .. }
                 | ParsedCommand::MilkAverage { .. }
@@ -775,12 +778,12 @@ async fn handle_official_message(
     let started = std::time::Instant::now();
     let event_lag_ms: Option<i64> = data.get("timestamp").and_then(Value::as_str).and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok()).map(|dt| (chrono::Local::now() - dt.with_timezone(&chrono::Local)).num_milliseconds());
 
-    let reply = if content.is_empty() {
+    let (reply, checkup_attachments) = if content.is_empty() {
         message_log(db_path, "in", &peer, "[非文本消息]");
-        "我目前只看得懂文字消息哦～\n可以这样对我说：「今天奶量180ml 大便1次」。".to_string()
+        ("我目前只看得懂文字消息哦～\n可以这样对我说：「今天奶量180ml 大便1次」。".to_string(), Vec::new())
     } else {
         message_log(db_path, "in", &peer, &content);
-        service::respond(db_path, pending, &chat, &content)
+        service::respond_with_attachments(db_path, pending, &chat, &content)
     };
     if reply.trim().is_empty() {
         return;
@@ -791,10 +794,10 @@ async fn handle_official_message(
     let mut refreshed = false;
     let mut network_retries = 0u8;
     loop {
-        match send_official_message(client, config, access_token, &target, &content_to_send, msg_id).await {
+        match send_official_message(client, config, access_token, &target, &content_to_send, msg_id, 1).await {
             Ok(()) => {
                 eprintln!("[qq-latency] msg_id={} processing_ms={} event_lag_ms={:?}", msg_id, started.elapsed().as_millis(), event_lag_ms);
-                return;
+                break;
             }
             Err(SendError::TokenExpired) if !refreshed => {
                 refreshed = true;
@@ -824,6 +827,9 @@ async fn handle_official_message(
                 return;
             }
         }
+    }
+    if !checkup_attachments.is_empty() {
+        deliver_official_checkup_files(db_path, config, client, access_token, &target, msg_id, checkup_attachments).await;
     }
 }
 
@@ -935,6 +941,7 @@ async fn send_official_message(
     target: &OfficialTarget,
     content: &str,
     msg_id: &str,
+    msg_seq: i64,
 ) -> Result<(), SendError> {
     let url = match target {
         OfficialTarget::Private { user_openid } => format!(
@@ -955,7 +962,7 @@ async fn send_official_message(
             "msg_type": 0,
             "content": content,
             "msg_id": msg_id,
-            "msg_seq": 1
+            "msg_seq": msg_seq
         }))
         .send()
         .await
@@ -973,6 +980,161 @@ async fn send_official_message(
         "{}（HTTP {status}）",
         api_error_message(status, &body)
     )))
+}
+
+/// 读取要发送的体检附件。桌面端附件库是 `<db 所在目录>/checkup-files/<sha>`；
+/// 云端 worker 与 gateway 共用 `<store>/files/<sha>`。两处都只接受 SHA-256 十六进制名。
+fn read_checkup_attachment_bytes(db_path: &Path, sha256: &str) -> Result<Vec<u8>, String> {
+    if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("附件校验值格式异常".to_string());
+    }
+    let root = db_path.parent().unwrap_or_else(|| Path::new("."));
+    for folder in ["checkup-files", "files"] {
+        let path = root.join(folder).join(sha256);
+        match fs::read(&path) {
+            Ok(bytes) => return Ok(bytes),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(format!("读取体检附件失败：{err}")),
+        }
+    }
+    Err("本机还没有这份体检附件，可能附件尚未同步完成".to_string())
+}
+
+/// 把文件二进制上传到 QQ 官方文件接口（单聊和群聊的接口互不通用）。
+/// `file_type`: 1 仅 png/jpg 图片，其他文件（包括 PDF/Word/Excel）用 4。
+async fn upload_official_file(
+    client: &Client,
+    access_token: &str,
+    target: &OfficialTarget,
+    file_name: &str,
+    bytes: &[u8],
+    file_type: i64,
+) -> Result<String, SendError> {
+    let url = match target {
+        OfficialTarget::Private { user_openid } => format!("{}/v2/users/{}/files", official_api_base(), urlencoding::encode(user_openid)),
+        OfficialTarget::Group { group_openid } => format!("{}/v2/groups/{}/files", official_api_base(), urlencoding::encode(group_openid)),
+    };
+    // QQ 的 file_data 是文件二进制经标准 Base64 编码后的字符串，不是 URL。
+    // srv_send_msg=false: 先拿 file_info，再用下面的 msg_type=7 消息发送。
+    let payload = json!({
+        "file_type": file_type,
+        "file_name": file_name,
+        "file_data": BASE64.encode(bytes),
+        "srv_send_msg": false
+    });
+    let response = client
+        .post(url)
+        .header("Authorization", format!("QQBot {access_token}"))
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|err| SendError::Other(format!("无法连接 QQ 官方文件上传接口：{err}")))?;
+    let (status, body) = read_json(response).await.map_err(SendError::Other)?;
+    let err_code = body.get("err_code").and_then(value_to_i64).unwrap_or(0);
+    if (200..300).contains(&status) && err_code == 0 {
+        if let Some(file_info) = body.get("file_info").and_then(Value::as_str).filter(|value| !value.is_empty()) {
+            return Ok(file_info.to_string());
+        }
+        return Err(SendError::Other("上传体检附件失败：QQ 没有返回 file_info。".to_string()));
+    }
+    if status == 401 || err_code == 40011027 {
+        return Err(SendError::TokenExpired);
+    }
+    Err(SendError::Other(format!("上传体检附件失败：{}（HTTP {status}）", api_error_message(status, &body))))
+}
+
+/// 使用上传得到的 file_info 发送一条富媒体消息（msg_type=7）。
+async fn send_official_media(
+    client: &Client,
+    access_token: &str,
+    target: &OfficialTarget,
+    file_info: &str,
+    msg_id: &str,
+    msg_seq: i64,
+) -> Result<(), SendError> {
+    let url = match target {
+        OfficialTarget::Private { user_openid } => format!("{}/v2/users/{}/messages", official_api_base(), urlencoding::encode(user_openid)),
+        OfficialTarget::Group { group_openid } => format!("{}/v2/groups/{}/messages", official_api_base(), urlencoding::encode(group_openid)),
+    };
+    let response = client
+        .post(url)
+        .header("Authorization", format!("QQBot {access_token}"))
+        .json(&json!({
+            "msg_type": 7,
+            "media": { "file_info": file_info },
+            "msg_id": msg_id,
+            "msg_seq": msg_seq
+        }))
+        .send()
+        .await
+        .map_err(|err| SendError::Other(format!("无法连接 QQ 官方消息接口：{err}")))?;
+    let (status, body) = read_json(response).await.map_err(SendError::Other)?;
+    let err_code = body.get("err_code").and_then(value_to_i64).unwrap_or(0);
+    if (200..300).contains(&status) && err_code == 0 { return Ok(()); }
+    if status == 401 || err_code == 40011027 { return Err(SendError::TokenExpired); }
+    Err(SendError::Other(format!("发送体检附件失败：{}（HTTP {status}）", api_error_message(status, &body))))
+}
+
+/// 文字回复已占用 msg_seq=1，附件从 2 开始依次发送。服务层已按渠道回复上限分页：
+/// 单聊最多 3 个附件、群聊最多 4 个附件。某个文件失败不会重发已成功消息。
+async fn deliver_official_checkup_files(
+    db_path: &Path,
+    config: &BotConfig,
+    client: &Client,
+    access_token: &mut String,
+    target: &OfficialTarget,
+    msg_id: &str,
+    attachments: Vec<service::QqCheckupAttachment>,
+) {
+    let mut msg_seq = 2i64;
+    let mut sent = 0usize;
+    for attachment in attachments {
+        let bytes = match read_checkup_attachment_bytes(db_path, &attachment.sha256) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                message_log(db_path, "system", "QQ 官方机器人", &format!("未发送附件「{}」：{error}（msg_id={msg_id}）", attachment.original_name));
+                msg_seq += 1;
+                continue;
+            }
+        };
+        if bytes.is_empty() || bytes.len() > service::QQ_CHECKUP_DIRECT_UPLOAD_MAX_BYTES {
+            message_log(db_path, "system", "QQ 官方机器人", &format!("未发送附件「{}」：文件为空或超过 QQ 直传 5MB 上限（msg_id={msg_id}）", attachment.original_name));
+            msg_seq += 1;
+            continue;
+        }
+        let file_type = if attachment.mime == "image/png" || attachment.mime == "image/jpeg" { 1 } else { 4 };
+        let mut refreshed = false;
+        let delivered = loop {
+            match upload_official_file(client, access_token, target, &attachment.original_name, &bytes, file_type).await {
+                Ok(file_info) => match send_official_media(client, access_token, target, &file_info, msg_id, msg_seq).await {
+                    Ok(()) => break true,
+                    Err(SendError::TokenExpired) if !refreshed => {
+                        refreshed = true;
+                        match fetch_access_token(client, &config.official_app_id, &config.official_app_secret).await {
+                            Ok(token) => { *access_token = token.access_token; continue; }
+                            Err(error) => { message_log(db_path, "system", "QQ 官方机器人", &format!("刷新 access_token 失败：{error}")); break false; }
+                        }
+                    }
+                    Err(SendError::TokenExpired) => { message_log(db_path, "system", "QQ 官方机器人", "发送体检附件失败：access_token 刷新后仍被拒绝。"); break false; }
+                    Err(SendError::Other(error)) => { message_log(db_path, "system", "QQ 官方机器人", &format!("发送体检附件失败：{error}（msg_id={msg_id}）")); break false; }
+                },
+                Err(SendError::TokenExpired) if !refreshed => {
+                    refreshed = true;
+                    match fetch_access_token(client, &config.official_app_id, &config.official_app_secret).await {
+                        Ok(token) => { *access_token = token.access_token; continue; }
+                        Err(error) => { message_log(db_path, "system", "QQ 官方机器人", &format!("刷新 access_token 失败：{error}")); break false; }
+                    }
+                }
+                Err(SendError::TokenExpired) => { message_log(db_path, "system", "QQ 官方机器人", "上传体检附件失败：access_token 刷新后仍被拒绝。"); break false; }
+                Err(SendError::Other(error)) => { message_log(db_path, "system", "QQ 官方机器人", &format!("上传体检附件失败：{error}（msg_id={msg_id}）")); break false; }
+            }
+        };
+        if delivered { sent += 1; }
+        msg_seq += 1;
+    }
+    if sent > 0 {
+        message_log(db_path, "system", "QQ 官方机器人", &format!("已向当前 QQ 聊天发送 {sent} 个体检附件（msg_id={msg_id}）"));
+    }
 }
 
 /// QQ proactive message: an active send has no msg_id. The user's QQ client
@@ -1126,6 +1288,7 @@ mod tests {
         reply_tx: mpsc::UnboundedSender<String>,
         reply_rx: AsyncMutex<mpsc::UnboundedReceiver<String>>,
         done_tx: AsyncMutex<Option<oneshot::Sender<Result<(), String>>>>,
+        uploads: AsyncMutex<Vec<Value>>,
         ws_url: String,
     }
 
@@ -1155,7 +1318,11 @@ mod tests {
         if !bearer_is_valid(headers) {
             return Json(json!({"err_code": 40011027, "message": "token invalid"}));
         }
-        let content = body.get("content").and_then(Value::as_str).unwrap_or("");
+        let content = if body.get("msg_type").and_then(value_to_i64) == Some(7) {
+            format!("[media:{}]", body.pointer("/media/file_info").and_then(Value::as_str).unwrap_or(""))
+        } else {
+            body.get("content").and_then(Value::as_str).unwrap_or("").to_string()
+        };
         let msg_id = body.get("msg_id").and_then(Value::as_str).unwrap_or("");
         let msg_seq = body.get("msg_seq").and_then(value_to_i64).unwrap_or(0);
         let _ = state.reply_tx.send(format!("{chat}|{openid}|{msg_id}|{msg_seq}|{content}"));
@@ -1178,6 +1345,37 @@ mod tests {
         Json(body): Json<Value>,
     ) -> Json<Value> {
         push_reply(&state, "group", &group_openid, &headers, &body)
+    }
+
+    async fn mock_upload_file(
+        AxumState(state): AxumState<Arc<MockOfficialState>>,
+        AxumPath(openid): AxumPath<String>,
+        headers: HeaderMap,
+        Json(body): Json<Value>,
+    ) -> Json<Value> {
+        if !bearer_is_valid(&headers) {
+            return Json(json!({"err_code": 40011027, "message": "token invalid"}));
+        }
+        let Some(file_data) = body.get("file_data").and_then(Value::as_str) else {
+            return Json(json!({"err_code": 10000, "message": "file_data is required"}));
+        };
+        let Ok(decoded) = BASE64.decode(file_data) else {
+            return Json(json!({"err_code": 10000, "message": "file_data must be valid base64"}));
+        };
+        let file_name = body.get("file_name").and_then(Value::as_str).unwrap_or("").to_string();
+        let file_type = body.get("file_type").and_then(value_to_i64).unwrap_or(0);
+        let srv_send_msg = body.get("srv_send_msg").and_then(Value::as_bool);
+        let mut uploads = state.uploads.lock().await;
+        let sequence = uploads.len() + 1;
+        uploads.push(json!({
+            "openid": openid,
+            "file_name": file_name,
+            "file_type": file_type,
+            "srv_send_msg": srv_send_msg,
+            "data_len": decoded.len(),
+            "data_text": String::from_utf8_lossy(&decoded).to_string(),
+        }));
+        Json(json!({"file_info": format!("mock-file-info-{sequence}"), "ttl": 300}))
     }
 
     async fn mock_ws(ws: WebSocketUpgrade, AxumState(state): AxumState<Arc<MockOfficialState>>) -> Response {
@@ -1296,6 +1494,64 @@ mod tests {
             }
         }
 
+        // ---- Checkup report query: text summary followed by original files ----
+        let checkup_author = json!({"id": user_openid, "user_openid": user_openid, "username": "测试用户"});
+        send_ws_json(&mut socket, &json!({
+            "op": 0, "s": 6, "t": "C2C_MESSAGE_CREATE", "id": "evt-checkup-1",
+            "d": { "id": "msg-checkup-1", "content": "查看检查报告", "author": checkup_author.clone(), "timestamp": "2026-12-20T10:00:00+08:00" }
+        })).await?;
+        for seq in 1..=4i64 {
+            let raw = expect_mock_reply(&state, "checkup private page1").await?;
+            let parts: Vec<&str> = raw.splitn(5, '|').collect();
+            if parts.len() != 5 || parts[0] != "private" || parts[1] != user_openid || parts[2] != "msg-checkup-1" || parts[3] != seq.to_string() {
+                return Err(format!("checkup reply target/seq mismatch: {raw}"));
+            }
+            if seq == 1 {
+                if !parts[4].contains("第 1/2 页") || !parts[4].contains("共 1 条记录 · 5 个附件") || !parts[4].contains("回复「查看检查报告 2」看下一页") {
+                    return Err(format!("checkup page1 text mismatch: {}", parts[4]));
+                }
+            } else {
+                let expected = format!("[media:mock-file-info-{}]", seq - 1);
+                if parts[4] != expected { return Err(format!("checkup page1 expected media {expected}, got {}", parts[4])); }
+            }
+        }
+        send_ws_json(&mut socket, &json!({
+            "op": 0, "s": 7, "t": "C2C_MESSAGE_CREATE", "id": "evt-checkup-2",
+            "d": { "id": "msg-checkup-2", "content": "查看检查报告 2", "author": checkup_author.clone(), "timestamp": "2026-12-20T10:00:00+08:00" }
+        })).await?;
+        for seq in 1..=3i64 {
+            let raw = expect_mock_reply(&state, "checkup private page2").await?;
+            let parts: Vec<&str> = raw.splitn(5, '|').collect();
+            if parts.len() != 5 || parts[0] != "private" || parts[1] != user_openid || parts[2] != "msg-checkup-2" || parts[3] != seq.to_string() {
+                return Err(format!("checkup page2 reply target/seq mismatch: {raw}"));
+            }
+            if seq == 1 {
+                if !parts[4].contains("第 2/2 页") || !parts[4].contains("这是最后一页") {
+                    return Err(format!("checkup page2 text mismatch: {}", parts[4]));
+                }
+            } else {
+                let expected = format!("[media:mock-file-info-{}]", seq + 2);
+                if parts[4] != expected { return Err(format!("checkup page2 expected media {expected}, got {}", parts[4])); }
+            }
+        }
+        {
+            let uploads = state.uploads.lock().await;
+            let expected_files = [
+                ("血常规.pdf", 4i64, 18usize), ("照片.png", 1i64, 18usize), ("甲功.pdf", 4, 18),
+                ("心电.pdf", 4, 18), ("复查.pdf", 4, 18),
+            ];
+            if uploads.len() != expected_files.len() { return Err(format!("expected 5 checkup uploads, got {}", uploads.len())); }
+            for (upload, (name, file_type, len)) in uploads.iter().zip(expected_files.iter()) {
+                if upload.get("file_name").and_then(Value::as_str) != Some(*name)
+                    || upload.get("file_type").and_then(value_to_i64) != Some(*file_type)
+                    || upload.get("openid").and_then(Value::as_str) != Some(user_openid)
+                    || upload.get("srv_send_msg").and_then(Value::as_bool) != Some(false)
+                    || upload.get("data_len").and_then(value_to_i64) != Some(*len as i64) {
+                    return Err(format!("upload payload mismatch for {name}: {upload}"));
+                }
+            }
+        }
+
         // ---- Full-mode group event (GROUP_MESSAGE_CREATE, no @) -------------
         let group_openid = "TESTGROUP_OPENID_5678";
         let member_openid = "TESTMEMBER_OPENID_9012";
@@ -1406,6 +1662,22 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn reads_checkup_blobs_from_desktop_or_worker_store_and_rejects_unsafe_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("worker.db");
+        let worker_sha = "a".repeat(64);
+        fs::create_dir_all(dir.path().join("files")).unwrap();
+        fs::write(dir.path().join("files").join(&worker_sha), b"worker-blob").unwrap();
+        assert_eq!(read_checkup_attachment_bytes(&db_path, &worker_sha).unwrap(), b"worker-blob");
+        let desktop_sha = "b".repeat(64);
+        fs::create_dir_all(dir.path().join("checkup-files")).unwrap();
+        fs::write(dir.path().join("checkup-files").join(&desktop_sha), b"desktop-blob").unwrap();
+        assert_eq!(read_checkup_attachment_bytes(&db_path, &desktop_sha).unwrap(), b"desktop-blob");
+        assert!(read_checkup_attachment_bytes(&db_path, "../cloud-storage.json").is_err());
+        assert!(read_checkup_attachment_bytes(&db_path, &"c".repeat(64)).is_err());
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn official_adapter_roundtrip_with_mock_platform() {
         let dir = tempfile::tempdir().unwrap();
@@ -1416,6 +1688,28 @@ mod tests {
         {
             let conn = crate::db::connect(&db_path).unwrap();
             crate::db::create_baby(&conn, "小满", &birthday, "girl").unwrap();
+            let baby = crate::db::require_baby(&conn).unwrap();
+            // Five tiny checkup attachments on disk: private page 1 sends three
+            // (text + 3 attachments = QQ single-chat passive reply limit of 4),
+            // then page 2 sends the remaining two under the next inbound msg_id.
+            let blob_dir = dir.path().join("checkup-files");
+            std::fs::create_dir_all(&blob_dir).unwrap();
+            let payloads: Vec<Vec<u8>> = vec![
+                b"%PDF-mock-report-1".to_vec(), b"\x89PNG\r\n\x1a\nmock-photo".to_vec(),
+                b"%PDF-mock-report-3".to_vec(), b"%PDF-mock-report-4".to_vec(), b"%PDF-mock-report-5".to_vec(),
+            ];
+            let files = [
+                ("血常规.pdf", "application/pdf"), ("照片.png", "image/png"), ("甲功.pdf", "application/pdf"),
+                ("心电.pdf", "application/pdf"), ("复查.pdf", "application/pdf"),
+            ];
+            let stamp = "2026-12-18T09:00:00";
+            conn.execute("INSERT INTO checkup_records (baby_id, checkup_date, title, checkup_type, record_kind, hospital, department, notes, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)", rusqlite::params![baby.id, "2026-12-18", "42天儿保", "儿童保健体检", "exam_report", "省立医院", "儿童保健科", "", stamp]).unwrap();
+            let checkup_id = conn.last_insert_rowid();
+            for (index, ((name, mime), bytes)) in files.iter().zip(payloads.iter()).enumerate() {
+                let sha = format!("{:064x}", index + 1);
+                std::fs::write(blob_dir.join(&sha), bytes).unwrap();
+                conn.execute("INSERT INTO checkup_files (checkup_id, sha256, original_name, mime, size_bytes, created_at, sort_order) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)", rusqlite::params![checkup_id, sha, name, mime, bytes.len() as i64, stamp, index as i64]).unwrap();
+            }
         }
         let pending: PendingBindState = Arc::new(StdMutex::new(None));
         let code = crate::bot::service::generate_bind_code(&pending).code;
@@ -1430,6 +1724,7 @@ mod tests {
             reply_tx,
             reply_rx: AsyncMutex::new(reply_rx),
             done_tx: AsyncMutex::new(Some(done_tx)),
+            uploads: AsyncMutex::new(Vec::new()),
             ws_url: format!("ws://127.0.0.1:{}/official-ws", addr.port()),
         });
         let app = Router::new()
@@ -1438,6 +1733,8 @@ mod tests {
             .route("/official-ws", get(mock_ws))
             .route("/v2/users/{openid}/messages", post(mock_send_user))
             .route("/v2/groups/{group_openid}/messages", post(mock_send_group))
+            .route("/v2/users/{openid}/files", post(mock_upload_file))
+            .route("/v2/groups/{group_openid}/files", post(mock_upload_file))
             .with_state(state.clone());
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();

@@ -1,9 +1,10 @@
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime, Weekday};
 use rand::Rng;
-use rusqlite::Connection;
+use rusqlite::{params, Connection};
 
 use super::parser::{self, ParsedCommand, RecordDraft};
 use crate::db::{self, AppError, AppResult};
@@ -98,6 +99,28 @@ pub fn respond(
     chat: &ChatContext<'_>,
     text: &str,
 ) -> String {
+    respond_internal(db_path, pending, chat, text, false).0
+}
+
+/// QQ 官方机器人用：文字回复之外，同时取出当前页可直传的体检附件。
+/// 仅对已绑定且确实解析为体检查询的消息返回附件，避免任何未绑定聊天读到文件。
+pub fn respond_with_attachments(
+    db_path: &Path,
+    pending: &PendingBindState,
+    chat: &ChatContext<'_>,
+    text: &str,
+) -> (String, Vec<QqCheckupAttachment>) {
+    respond_internal(db_path, pending, chat, text, true)
+}
+
+fn respond_internal(
+    db_path: &Path,
+    pending: &PendingBindState,
+    chat: &ChatContext<'_>,
+    text: &str,
+    deliver_checkup_attachments: bool,
+) -> (String, Vec<QqCheckupAttachment>) {
+    let reply = (|| -> String {
     let now = Local::now();
     let today = now.date_naive();
     let command = parser::parse_command(text, today);
@@ -177,6 +200,10 @@ pub fn respond(
                 }
                 ParsedCommand::ReminderList => format_reminder_list(&conn, &baby, chat, now),
                 ParsedCommand::ReminderCancel { id } => format_reminder_cancel(&conn, &baby, chat, id, now),
+                ParsedCommand::Checkups { kind, page } => match format_checkups_reply(&conn, &baby, kind.as_deref(), page, chat.chat_type, deliver_checkup_attachments) {
+                    Ok(reply) => reply,
+                    Err(err) => format!("查看体检档案时出了点问题，请稍后再试。（{err}）"),
+                },
                 ParsedCommand::Growth => match format_growth_reply(&conn, &baby, today) {
                     Ok(reply) => reply,
                     Err(err) => format!("查看成长足迹时出了点问题，请稍后再试。（{err}）"),
@@ -194,6 +221,25 @@ pub fn respond(
             }
         }
     }
+    })();
+    if !deliver_checkup_attachments { return (reply, Vec::new()); }
+    let ParsedCommand::Checkups { kind, page } = parser::parse_command(text, Local::now().date_naive()) else {
+        return (reply, Vec::new());
+    };
+    let Ok(conn) = db::connect(db_path) else { return (reply, Vec::new()); };
+    if !matches!(db::find_binding(&conn, chat.provider, chat.chat_type, chat.group_id, chat.user_id), Ok(Some(_))) {
+        return (reply, Vec::new());
+    }
+    let Ok(baby) = db::require_baby(&conn) else { return (reply, Vec::new()); };
+    let Ok(files) = qq_checkup_unique_files(&conn, baby.id, kind.as_deref()) else { return (reply, Vec::new()); };
+    let page_size = qq_checkup_page_size(chat.chat_type);
+    let start = page.saturating_sub(1).saturating_mul(page_size);
+    let attachments = files.into_iter()
+        .filter(|file| file.size_bytes > 0 && file.size_bytes <= QQ_CHECKUP_DIRECT_UPLOAD_MAX_BYTES as i64)
+        .skip(start).take(page_size)
+        .map(|file| QqCheckupAttachment { sha256: file.sha256, original_name: file.original_name, mime: file.mime, size_bytes: file.size_bytes })
+        .collect();
+    (reply, attachments)
 }
 
 fn handle_bind(
@@ -293,6 +339,7 @@ fn help_text(bound: bool) -> String {
 · 直接问：大便几次了 / 小便几次了 / 吃过什么药了 / 今天奶量多少
 · 宝宝多大了 / 出生多少天了
 · 成长趋势
+· 查看检查报告 / 查看病历 / 查看体检档案（QQ 官方机器人逐页发附件）
 
 【时间提醒】
 · 距离上次喝奶多久了
@@ -333,6 +380,7 @@ fn unknown_prompt() -> String {
 · 设提醒：「30分钟后提醒我温奶」「1小时后提醒我吃药」；发「我的提醒」查看
 · 记一笔：句首加「记录」，如「记录 奶量120ml 大便1次」
 · 记亲喂：「亲喂 15min 左侧」；记奶粉可带时间：「奶粉 50 12:00」
+· 看体检：「查看检查报告」「查看病历」
 · 更多说法：「帮助」
 
 如果还是没反应，换一个上面的说法试试。".to_string()
@@ -1387,6 +1435,132 @@ fn format_reminder_cancel(
 // Tests
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// QQ 官方机器人：体检档案（检查报告 / 病历）查询与附件分页
+// ---------------------------------------------------------------------------
+
+/// 官方机器人直传附件的上限（QQ 文档：file_data 直接上传必须小于等于 5MB）。
+pub const QQ_CHECKUP_DIRECT_UPLOAD_MAX_BYTES: usize = 5 * 1024 * 1024;
+
+/// 要发给 QQ 官方接口的一份体检附件（二进制由官方适配器从本机附件库读取）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct QqCheckupAttachment {
+    pub sha256: String,
+    pub original_name: String,
+    pub mime: String,
+    pub size_bytes: i64,
+}
+
+#[derive(Debug, Clone)]
+struct QqCheckupFileRow {
+    sha256: String,
+    original_name: String,
+    mime: String,
+    size_bytes: i64,
+    checkup_date: String,
+    title: String,
+    hospital: String,
+}
+
+/// 一条用户消息的被动回复额度 = 1 条文字 + 若干附件。QQ 官方文档目前写的是
+/// 单聊最多 4 次、群聊最多 5 次，所以每页分别放 3 个 / 4 个附件。
+fn qq_checkup_page_size(chat_type: &str) -> usize {
+    if chat_type == "group" { 4 } else { 3 }
+}
+
+/// 按体检日期从新到旧、同一次体检内按原顺序取附件，并按 SHA-256 去重。
+/// 与 App 的「检查报告/病历」文件夹一样：同一个文件出现在多条记录里只展示/发送一次。
+fn qq_checkup_unique_files(conn: &Connection, baby_id: i64, kind: Option<&str>) -> AppResult<Vec<QqCheckupFileRow>> {
+    let mut stmt = conn.prepare("SELECT f.sha256, f.original_name, f.mime, f.size_bytes, r.checkup_date, r.title, r.hospital FROM checkup_files f JOIN checkup_records r ON r.id = f.checkup_id WHERE r.baby_id = ?1 AND (?2 IS NULL OR COALESCE(NULLIF(r.record_kind, ''), 'exam_report') = ?2) ORDER BY r.checkup_date DESC, r.id DESC, f.sort_order ASC, f.id ASC")?;
+    let mapped = stmt.query_map(params![baby_id, kind], |row| Ok(QqCheckupFileRow {
+        sha256: row.get(0)?,
+        original_name: row.get(1)?,
+        mime: row.get(2)?,
+        size_bytes: row.get(3)?,
+        checkup_date: row.get(4)?,
+        title: row.get(5)?,
+        hospital: row.get(6)?,
+    }))?;
+    let mut seen = HashSet::new();
+    let mut files = Vec::new();
+    for row in mapped {
+        let row = row?;
+        if seen.insert(row.sha256.clone()) { files.push(row); }
+    }
+    Ok(files)
+}
+
+fn clip_checkup_label(value: &str, max_chars: usize) -> String {
+    let normalized = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.chars().count() <= max_chars { return normalized; }
+    let mut out: String = normalized.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn qq_checkup_date_label(raw: &str) -> String {
+    NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+        .map(|date| format!("{}年{}月{}日", date.year(), date.month(), date.day()))
+        .unwrap_or_else(|_| raw.to_string())
+}
+
+/// 附件的文字清单按页生成；真正附加的原始文件由 official 适配器发送。
+/// deliver_checkup_attachments=false 时（如 OneBot 渠道）只给说明，不会承诺发送文件。
+fn format_checkups_reply(conn: &Connection, baby: &Baby, kind: Option<&str>, page: usize, chat_type: &str, deliver_checkup_attachments: bool) -> AppResult<String> {
+    let label = match kind { Some("medical_record") => "病历", Some("exam_report") => "检查报告", _ => "体检档案" };
+    let record_count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM checkup_records WHERE baby_id = ?1 AND (?2 IS NULL OR COALESCE(NULLIF(record_kind, ''), 'exam_report') = ?2)",
+        params![baby.id, kind],
+        |row| row.get(0),
+    )?;
+    if record_count == 0 {
+        return Ok(format!("{}的{}里还没有记录。\n请先在电脑端的「体检档案」添加并保存，再来 QQ 查看。", baby.name, label));
+    }
+    let all_files = qq_checkup_unique_files(conn, baby.id, kind)?;
+    let eligible: Vec<&QqCheckupFileRow> = all_files.iter()
+        .filter(|file| file.size_bytes > 0 && file.size_bytes <= QQ_CHECKUP_DIRECT_UPLOAD_MAX_BYTES as i64)
+        .collect();
+    let oversized = all_files.len().saturating_sub(eligible.len());
+    let mut out = format!("{}的{} · QQ 查看\n共 {} 条记录 · {} 个附件。", baby.name, label, record_count, all_files.len());
+    if all_files.is_empty() {
+        out.push_str("\n已有记录，但还没有上传附件。请先在电脑端「体检档案」添加附件并同步。");
+        return Ok(out);
+    }
+    if !deliver_checkup_attachments {
+        out.push_str("\n当前接入方式不支持直接发送附件，请在电脑端「体检档案」查看完整文件。");
+        return Ok(out);
+    }
+    if eligible.is_empty() {
+        out.push_str("\n这些附件都超过 QQ 直传的 5MB 上限，暂时不能在 QQ 直接发送；请在电脑端「体检档案」查看。");
+        return Ok(out);
+    }
+    let page = page.max(1);
+    let page_size = qq_checkup_page_size(chat_type);
+    let total_pages = (eligible.len() + page_size - 1) / page_size;
+    if page > total_pages {
+        out.push_str(&format!("\n没有第 {page} 页了，共 {total_pages} 页。发「查看{label}」从第一页开始。"));
+        return Ok(out);
+    }
+    let start = (page - 1) * page_size;
+    let end = (start + page_size).min(eligible.len());
+    out.push_str(&format!("\n第 {page}/{total_pages} 页（第 {}–{} 个可发送附件）：", start + 1, end));
+    for (offset, file) in eligible[start..end].iter().enumerate() {
+        let name = { let value = clip_checkup_label(&file.original_name, 42); if value.is_empty() { "未命名附件".to_string() } else { value } };
+        let title = { let value = clip_checkup_label(&file.title, 24); if value.is_empty() { "未填写标题".to_string() } else { value } };
+        let hospital = { let value = clip_checkup_label(&file.hospital, 20); if value.is_empty() { "未填写医院".to_string() } else { value } };
+        out.push_str(&format!("\n{}. {} — {} · {} · {}", start + offset + 1, name, qq_checkup_date_label(&file.checkup_date), title, hospital));
+    }
+    if oversized > 0 {
+        out.push_str(&format!("\n另有 {oversized} 个附件超过 5MB，QQ 无法直传，请在电脑端查看。"));
+    }
+    if page < total_pages {
+        out.push_str(&format!("\n回复「查看{label} {}」看下一页。", page + 1));
+    } else if page > 1 {
+        out.push_str("\n这是最后一页。");
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1800,5 +1974,81 @@ mod tests {
         let after = db::load_bot_config(&conn).unwrap();
         assert!(!after.enabled, "a cleared app must not auto-start its gateway");
         assert_eq!(after.access_token.len(), 32, "the local access token is preserved");
+    }
+
+    #[test]
+    fn qq_checkup_reports_are_bound_filtered_deduplicated_and_paginated() {
+        let (_dir, path, pending) = setup();
+        let private = ChatContext { provider: "official", chat_type: "private", group_id: 0, user_id: 5001, display_name: "测试用户" };
+        let (reply, attachments) = respond_with_attachments(&path, &pending, &private, "查看检查报告");
+        assert!(reply.contains("还没有绑定"), "{reply}");
+        assert!(attachments.is_empty(), "unbound chat must never receive health files");
+        let code = generate_bind_code(&pending).code;
+        assert!(respond(&path, &pending, &private, &format!("绑定 {code}")).contains("绑定成功"));
+
+        let stamp = "2026-12-24T10:00:00";
+        let sha_a = "a".repeat(64);
+        let sha_b = "b".repeat(64);
+        let sha_c = "c".repeat(64);
+        let sha_d = "d".repeat(64);
+        let sha_e = "e".repeat(64);
+        let sha_m = "f".repeat(64);
+        {
+            let conn = db::connect(&path).unwrap();
+            let baby = db::require_baby(&conn).unwrap();
+            conn.execute("INSERT INTO checkup_records (baby_id, checkup_date, title, checkup_type, record_kind, hospital, department, notes, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)", params![baby.id, "2026-12-20", "42天儿保", "儿童保健体检", "exam_report", "省立医院", "儿童保健科", "", stamp]).unwrap();
+            let first = conn.last_insert_rowid();
+            let exam_files = [(&sha_a, "血常规.pdf", 1000i64), (&sha_b, "超大附件.pdf", 5 * 1024 * 1024 + 1), (&sha_c, "甲功.pdf", 2000), (&sha_d, "心电.pdf", 3000)];
+            for (index, (sha, name, size)) in exam_files.iter().enumerate() {
+                conn.execute("INSERT INTO checkup_files (checkup_id, sha256, original_name, mime, size_bytes, created_at, sort_order) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)", params![first, sha, name, "application/pdf", size, stamp, index as i64]).unwrap();
+            }
+            conn.execute("INSERT INTO checkup_records (baby_id, checkup_date, title, checkup_type, record_kind, hospital, department, notes, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)", params![baby.id, "2026-12-10", "复查", "复查", "exam_report", "济南市妇幼", "儿童保健科", "", stamp]).unwrap();
+            let second = conn.last_insert_rowid();
+            for (index, (sha, name, size)) in [(&sha_a, "重复的血常规.pdf", 1000i64), (&sha_e, "复查.pdf", 4000i64)].iter().enumerate() {
+                conn.execute("INSERT INTO checkup_files (checkup_id, sha256, original_name, mime, size_bytes, created_at, sort_order) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)", params![second, sha, name, "application/pdf", size, stamp, index as i64]).unwrap();
+            }
+            conn.execute("INSERT INTO checkup_records (baby_id, checkup_date, title, checkup_type, record_kind, hospital, department, notes, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)", params![baby.id, "2026-12-21", "门诊病历", "", "medical_record", "省立医院", "儿科", "", stamp]).unwrap();
+            let medical = conn.last_insert_rowid();
+            conn.execute("INSERT INTO checkup_files (checkup_id, sha256, original_name, mime, size_bytes, created_at, sort_order) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)", params![medical, &sha_m, "门诊病历.pdf", "application/pdf", 900i64, stamp, 0i64]).unwrap();
+        }
+
+        let (reply, attachments) = respond_with_attachments(&path, &pending, &private, "查看检查报告");
+        let names: Vec<&str> = attachments.iter().map(|a| a.original_name.as_str()).collect();
+        assert_eq!(names, vec!["血常规.pdf", "甲功.pdf", "心电.pdf"], "private page1: newest records, dedupe old duplicate, skip >5MB");
+        assert!(reply.contains("共 2 条记录 · 5 个附件"), "{reply}");
+        assert!(reply.contains("第 1/2 页"), "{reply}");
+        assert!(reply.contains("另有 1 个附件超过 5MB"), "{reply}");
+        assert!(reply.contains("回复「查看检查报告 2」看下一页"), "{reply}");
+
+        let (reply, attachments) = respond_with_attachments(&path, &pending, &private, "查看检查报告 2");
+        let names: Vec<&str> = attachments.iter().map(|a| a.original_name.as_str()).collect();
+        assert_eq!(names, vec!["复查.pdf"]);
+        assert!(reply.contains("第 2/2 页") && reply.contains("这是最后一页"), "{reply}");
+        let (reply, attachments) = respond_with_attachments(&path, &pending, &private, "查看检查报告 3");
+        assert!(attachments.is_empty());
+        assert!(reply.contains("没有第 3 页了"), "{reply}");
+
+        let (reply, attachments) = respond_with_attachments(&path, &pending, &private, "查看病历");
+        let names: Vec<&str> = attachments.iter().map(|a| a.original_name.as_str()).collect();
+        assert_eq!(names, vec!["门诊病历.pdf"], "kind filter excludes exam reports");
+        assert!(reply.contains("共 1 条记录 · 1 个附件"), "{reply}");
+        let (reply, attachments) = respond_with_attachments(&path, &pending, &private, "查看体检档案");
+        assert_eq!(attachments.len(), 3);
+        assert!(reply.contains("共 3 条记录 · 6 个附件"), "{reply}");
+
+        // Group chats get 4 attachments per page because QQ allows one more passive reply.
+        let group = ChatContext { provider: "official", chat_type: "group", group_id: 777, user_id: 0, display_name: "测试群成员" };
+        let group_code = generate_bind_code(&pending).code;
+        assert!(respond(&path, &pending, &group, &format!("绑定 {group_code}")).contains("绑定成功"));
+        let (reply, attachments) = respond_with_attachments(&path, &pending, &group, "查看检查报告");
+        let names: Vec<&str> = attachments.iter().map(|a| a.original_name.as_str()).collect();
+        assert_eq!(names, vec!["血常规.pdf", "甲功.pdf", "心电.pdf", "复查.pdf"]);
+        assert!(reply.contains("第 1/1 页"), "{reply}");
+
+        let stranger = ChatContext { provider: "official", chat_type: "private", group_id: 0, user_id: 9999, display_name: "未绑定用户" };
+        let (reply, attachments) = respond_with_attachments(&path, &pending, &stranger, "查看检查报告");
+        assert!(reply.contains("还没有绑定") && attachments.is_empty());
+        let text_only = respond(&path, &pending, &private, "查看检查报告");
+        assert!(text_only.contains("当前接入方式不支持直接发送附件"), "OneBot gets text only: {text_only}");
     }
 }

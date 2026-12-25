@@ -151,7 +151,7 @@ dependencies = [
 
 [[package]]
 name = "baby-growth-record"
-version = "1.5.26"
+version = "1.5.27"
 dependencies = [
  "axum",
  "base64 0.22.1",

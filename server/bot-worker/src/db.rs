@@ -180,6 +180,34 @@ CREATE TABLE IF NOT EXISTS processed_messages (
     processed_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_processed_messages_at ON processed_messages(processed_at);
+
+-- v6: 体检档案，附件文件本体放在 data_dir/checkup-files/<sha256>，这里只存元数据。
+CREATE TABLE IF NOT EXISTS checkup_records (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    baby_id      INTEGER NOT NULL REFERENCES babies(id) ON DELETE CASCADE,
+    checkup_date TEXT NOT NULL,
+    title        TEXT NOT NULL DEFAULT '',
+    checkup_type TEXT NOT NULL DEFAULT '',
+    record_kind  TEXT NOT NULL DEFAULT 'exam_report',
+    hospital     TEXT NOT NULL DEFAULT '',
+    department   TEXT NOT NULL DEFAULT '',
+    notes        TEXT NOT NULL DEFAULT '',
+    created_at   TEXT NOT NULL,
+    updated_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_checkups_baby_date ON checkup_records(baby_id, checkup_date);
+CREATE TABLE IF NOT EXISTS checkup_files (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    checkup_id    INTEGER NOT NULL REFERENCES checkup_records(id) ON DELETE CASCADE,
+    sha256        TEXT NOT NULL,
+    original_name TEXT NOT NULL,
+    mime          TEXT NOT NULL DEFAULT '',
+    size_bytes    INTEGER NOT NULL DEFAULT 0,
+    created_at    TEXT NOT NULL,
+    sort_order    INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_checkup_files_checkup ON checkup_files(checkup_id);
+CREATE INDEX IF NOT EXISTS idx_checkup_files_sha ON checkup_files(sha256);
 "#;
 
 pub fn init_db(path: &Path) -> AppResult<()> {
@@ -245,7 +273,16 @@ pub fn init_db(path: &Path) -> AppResult<()> {
         conn.execute_batch("ALTER TABLE reminders ADD COLUMN updated_at TEXT NOT NULL DEFAULT '';")?;
         conn.execute_batch("UPDATE reminders SET updated_at = COALESCE(sent_at, created_at) WHERE updated_at = '';")?;
     }
-    conn.pragma_update(None, "user_version", 5)?;
+    // v7: 区分检查报告 / 病历。既有体检资料默认归为检查报告，用户可在编辑里改。
+    let mut checkup_columns: Vec<String> = Vec::new();
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(checkup_records)")?;
+        for name in stmt.query_map([], |row| row.get::<_, String>(1))? { checkup_columns.push(name?); }
+    }
+    if !checkup_columns.iter().any(|name| name == "record_kind") {
+        conn.execute_batch("ALTER TABLE checkup_records ADD COLUMN record_kind TEXT NOT NULL DEFAULT 'exam_report';")?;
+    }
+    conn.pragma_update(None, "user_version", 7)?;
     Ok(())
 }
 
@@ -1307,6 +1344,8 @@ pub fn clear_all_data(conn: &Connection) -> AppResult<()> {
         "DELETE FROM reminders;
          DELETE FROM official_targets;
          DELETE FROM processed_messages;
+         DELETE FROM checkup_files;
+         DELETE FROM checkup_records;
          DELETE FROM bot_logs;
          DELETE FROM bot_bindings;
          DELETE FROM care_records;

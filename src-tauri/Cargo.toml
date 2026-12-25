@@ -1,6 +1,6 @@
 [package]
 name = "baby-growth-record"
-version = "1.5.26"
+version = "1.5.27"
 description = "宝宝成长记录 - 本地优先的宝宝成长日记与 QQ 机器人"
 authors = ["Baby Growth Record"]
 edition = "2021"

@@ -17,6 +17,8 @@ pub enum ParsedCommand {
     /// 更正已有用药记录的药名：日期 + 可选时间 + 旧药名 → 新药名
     EditMedication { date: NaiveDate, time: Option<NaiveTime>, old_name: String, new_name: String },
     Growth,
+    /// 查看体检档案：None=全部；Some("exam_report")=检查报告；Some("medical_record")=病历。page 从 1 开始。
+    Checkups { kind: Option<String>, page: usize },
     /// 距离最近一次喂养（喝奶/吃饭）已经过去多久
     LastFeed,
     /// 宝宝出生多少天了 / 多大了
@@ -172,6 +174,9 @@ pub fn parse_command(raw: &str, today: NaiveDate) -> ParsedCommand {
     // Natural-language elapsed-time questions about the last feeding.
     // Must be checked before generic QueryDate so “多久 / 上次 / 几小时” win.
     if !forced_record {
+        if let Some((kind, page)) = checkup_query_kind(content) {
+            return ParsedCommand::Checkups { kind, page };
+        }
         if is_last_feed_question(content) {
             return ParsedCommand::LastFeed;
         }
@@ -506,6 +511,32 @@ fn parse_medication_edit_command(content: &str, today: NaiveDate) -> Option<Pars
         old_name,
         new_name,
     })
+}
+
+/// 「查看检查报告」「查看病历」「查看体检档案」→ 体检档案查询。
+/// 中文里常被写错的「病例」也按「病历」处理；同时提到病历和报告则返回全部。
+fn checkup_query_kind(content: &str) -> Option<(Option<String>, usize)> {
+    let lower = content.to_lowercase();
+    let report = lower.contains("检查报告") || lower.contains("体检报告") || lower.contains("检查报告单") || lower.contains("检查单") || lower.contains("检查结果");
+    let record = lower.contains("病历") || lower.contains("病例");
+    let archive = lower.contains("体检档案") || lower.contains("体检记录") || lower == "体检" || lower.contains("查看体检") || lower.contains("看看体检");
+    let kind = if report && record { None } else if record { Some("medical_record".to_string()) } else if report { Some("exam_report".to_string()) } else if archive { None } else { return None };
+    Some((kind, checkup_query_page(content)))
+}
+
+/// 可选页码：「查看检查报告 2」「查看检查报告第 2 页」。页与页由新的 QQ 消息分别回复，
+/// 因为 QQ 对一条用户消息的被动回复次数有限，逐页发送才能把全部附件都送到。
+fn checkup_query_page(content: &str) -> usize {
+    let trimmed = content.trim().trim_end_matches(|c: char| c.is_whitespace() || "。！!.？?".contains(c));
+    let patterns = [r"(?:第\s*)?(\d{1,3})\s*页\s*$", r"(?:档案|记录|体检|报告单|报告|检查单|检查结果|病历|病例)\s*(\d{1,3})\s*$"];
+    for pattern in patterns {
+        if let Some(caps) = Regex::new(pattern).unwrap().captures(trimmed) {
+            if let Some(page) = caps.get(1).and_then(|m| m.as_str().parse::<usize>().ok()).filter(|page| *page > 0) {
+                return page.min(999);
+            }
+        }
+    }
+    1
 }
 
 /// 「平均吃奶量」「本月平均奶量」「最近7天平均奶量」
@@ -1527,5 +1558,27 @@ mod tests {
         assert_ne!(parse_command("宝宝体重50克", today()), ParsedCommand::Age);
         assert_eq!(parse_command("今天天气真好", today()), ParsedCommand::Unknown);
         assert_ne!(parse_command("记录 出生多少天了", today()), ParsedCommand::Age);
+    }
+
+    #[test]
+    fn checkup_queries_parse_kind_and_page_without_becoming_records() {
+        let today = today();
+        let exam = |page| ParsedCommand::Checkups { kind: Some("exam_report".into()), page };
+        let record = |page| ParsedCommand::Checkups { kind: Some("medical_record".into()), page };
+        let all = |page| ParsedCommand::Checkups { kind: None, page };
+        assert_eq!(parse_command("查看检查报告", today), exam(1));
+        assert_eq!(parse_command("看看体检报告", today), exam(1));
+        assert_eq!(parse_command("查看检查报告 2", today), exam(2));
+        assert_eq!(parse_command("查看检查报告2", today), exam(2));
+        assert_eq!(parse_command("查看检查报告第 3 页", today), exam(3));
+        assert_eq!(parse_command("查看病历", today), record(1));
+        assert_eq!(parse_command("查看病例 第2页", today), record(2));
+        assert_eq!(parse_command("查看体检档案", today), all(1));
+        assert_eq!(parse_command("查看体检档案 2", today), all(2));
+        assert_eq!(parse_command("查看病历和检查报告", today), all(1));
+        // A date after the query must not be mistaken for the optional page number.
+        assert_eq!(parse_command("查看检查报告 2026-12-17", today), exam(1));
+        assert!(!matches!(parse_command("记录 检查报告", today), ParsedCommand::Checkups { .. }));
+        assert!(!matches!(parse_command("查看今天", today), ParsedCommand::Checkups { .. }));
     }
 }
